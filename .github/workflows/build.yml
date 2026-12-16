@@ -324,7 +324,7 @@ jobs:
                   arrow.clear()
                   capture { b ->
                       val fen = rec.fen(b, rect, flip, whiteMoves)
-                      if (fen == null) toast("Не распознал доску. Проверь рамку и калибровку")
+                      if (fen == null) toast("Не распознал доску.\n${rec.debug}")
                       else {
                           val e = engine ?: Engine(this).also { engine = it }
                           val mv = e.bestMove(fen)
@@ -354,17 +354,21 @@ jobs:
           /**
            * Распознавание доски по шаблонам. Сначала калибровка на начальной расстановке
            * (шаблоны фигур вырезаются прямо из твоего экрана), потом сравнение клеток с шаблонами.
-           * Фон клетки отсекается заливкой от краёв, поэтому светлые/тёмные клетки и подсветка хода не мешают.
+           * Фон клетки отсекается заливкой от краёв в полном разрешении (контур фигуры замкнут),
+           * поэтому светлые/тёмные клетки и подсветка хода не мешают.
            */
           class Recognizer(ctx: Context) {
               private val N = 32
-              private val TOL = 70
+              private val TOL = 60
               private val MIN = 100
               private val TYPES = "PNBRQKpnbrqk"
-              private val prefs = ctx.getSharedPreferences("tpl", Context.MODE_PRIVATE)
+              private val prefs = ctx.getSharedPreferences("tpl2", Context.MODE_PRIVATE)
               private var tpl: Array<ByteArray>? = null
               private var whiteLum = 0f
               private var blackLum = 0f
+
+              /** Что не так, если fen() вернул null. */
+              var debug = ""
 
               init {
                   val s = Array(12) { prefs.getString("t$it", null) }
@@ -380,41 +384,60 @@ jobs:
               private fun cell(src: Bitmap, r: RectF, row: Int, col: Int): Cell {
                   val cs = r.width() / 8f
                   val m = cs * 0.08f
-                  val side = (cs - 2 * m).toInt()
+                  val side = (cs - 2 * m).toInt().coerceIn(16, minOf(src.width, src.height))
                   val x = (r.left + col * cs + m).toInt().coerceIn(0, src.width - side)
                   val y = (r.top + row * cs + m).toInt().coerceIn(0, src.height - side)
-                  val px = IntArray(N * N)
-                  Bitmap.createScaledBitmap(Bitmap.createBitmap(src, x, y, side, side), N, N, true)
-                      .getPixels(px, 0, N, 0, 0, N, N)
+                  val px = IntArray(side * side)
+                  src.getPixels(px, 0, side, x, y, side, side)
 
-                  fun isBorder(k: Int): Boolean { val i = k / N; val j = k % N; return i == 0 || j == 0 || i == N - 1 || j == N - 1 }
-                  val border = (0 until N * N).filter { isBorder(it) }.map { px[it] }
-                  fun med(sh: Int) = border.map { (it shr sh) and 255 }.sorted()[border.size / 2]
+                  // цвет фона = медиана по краю вырезанного квадрата
+                  val border = IntArray(4 * side)
+                  for (j in 0 until side) {
+                      border[j] = px[j]
+                      border[side + j] = px[(side - 1) * side + j]
+                      border[2 * side + j] = px[j * side]
+                      border[3 * side + j] = px[j * side + side - 1]
+                  }
+                  fun med(sh: Int): Int {
+                      val a = IntArray(border.size) { (border[it] shr sh) and 255 }
+                      a.sort()
+                      return a[a.size / 2]
+                  }
                   val br = med(16); val bg = med(8); val bb = med(0)
                   fun near(p: Int) =
                       abs(((p shr 16) and 255) - br) + abs(((p shr 8) and 255) - bg) + abs((p and 255) - bb) < TOL
 
-                  val seen = BooleanArray(N * N)
-                  val q = IntArray(N * N)
+                  // заливка фона от краёв: всё, что не залилось, это фигура (вместе с заливкой внутри контура)
+                  val seen = BooleanArray(side * side)
+                  val q = IntArray(side * side)
                   var h = 0; var t = 0
                   fun push(n: Int) { if (!seen[n] && near(px[n])) { seen[n] = true; q[t++] = n } }
-                  for (k in 0 until N * N) if (isBorder(k)) push(k)
+                  for (j in 0 until side) { push(j); push((side - 1) * side + j); push(j * side); push(j * side + side - 1) }
                   while (h < t) {
-                      val k = q[h++]; val i = k / N; val j = k % N
-                      if (j < N - 1) push(k + 1)
+                      val k = q[h++]; val i = k / side; val j = k % side
+                      if (j < side - 1) push(k + 1)
                       if (j > 0) push(k - 1)
-                      if (i < N - 1) push(k + N)
-                      if (i > 0) push(k - N)
+                      if (i < side - 1) push(k + side)
+                      if (i > 0) push(k - side)
                   }
 
+                  // уменьшаем маску до N x N
                   val mask = ByteArray(N * N)
-                  var cnt = 0; var lum = 0f
-                  for (k in 0 until N * N) if (!seen[k]) {
-                      mask[k] = 1; cnt++
+                  var cnt = 0
+                  for (ty in 0 until N) for (tx in 0 until N) {
+                      val y0 = ty * side / N; val y1 = maxOf((ty + 1) * side / N, y0 + 1)
+                      val x0 = tx * side / N; val x1 = maxOf((tx + 1) * side / N, x0 + 1)
+                      var f = 0
+                      for (yy in y0 until y1) for (xx in x0 until x1) if (!seen[yy * side + xx]) f++
+                      if (f * 2 >= (y1 - y0) * (x1 - x0)) { mask[ty * N + tx] = 1; cnt++ }
+                  }
+                  var lum = 0f; var fc = 0
+                  for (k in 0 until side * side) if (!seen[k]) {
                       val p = px[k]
                       lum += 0.299f * ((p shr 16) and 255) + 0.587f * ((p shr 8) and 255) + 0.114f * (p and 255)
+                      fc++
                   }
-                  return Cell(mask, cnt, if (cnt > 0) lum / cnt else 0f)
+                  return Cell(mask, cnt, if (fc > 0) lum / fc else 0f)
               }
 
               private fun startPiece(rank: Int, file: Int): Char? = when (rank) {
@@ -437,7 +460,7 @@ jobs:
                       val c = cell(src, r, row, col)
                       if (c.count < MIN) return false
                       val i = TYPES.indexOf(ch)
-                      for (k in 0 until N * N) { val row = sum[i]; row[k] = row[k] + c.mask[k].toInt() }
+                      for (k in 0 until N * N) { val rw = sum[i]; rw[k] = rw[k] + c.mask[k].toInt() }
                       n[i]++
                       if (ch.isUpperCase()) lw.add(c.lum) else lb.add(c.lum)
                   }
@@ -452,9 +475,10 @@ jobs:
                   return true
               }
 
-              /** Возвращает FEN или null, если доска не распознана / не откалибрована. */
+              /** Возвращает FEN или null (тогда причина в debug). */
               fun fen(src: Bitmap, r: RectF, flip: Boolean, whiteMoves: Boolean): String? {
-                  val t = tpl ?: return null
+                  val t = tpl
+                  if (t == null) { debug = "нет калибровки"; return null }
                   val b = Array(8) { CharArray(8) { ' ' } }
                   for (row in 0..7) for (col in 0..7) {
                       val c = cell(src, r, row, col)
@@ -470,7 +494,6 @@ jobs:
                       val file = if (flip) 7 - col else col
                       b[rank][file] = TYPES[best]
                   }
-                  if (b.sumOf { rw -> rw.count { it == 'K' } } != 1 || b.sumOf { rw -> rw.count { it == 'k' } } != 1) return null
 
                   val rows = (7 downTo 0).joinToString("/") { rk ->
                       val sb = StringBuilder(); var e = 0
@@ -481,6 +504,10 @@ jobs:
                       if (e > 0) sb.append(e)
                       sb.toString()
                   }
+                  val nK = b.sumOf { rw -> rw.count { it == 'K' } }
+                  val nk = b.sumOf { rw -> rw.count { it == 'k' } }
+                  if (nK != 1 || nk != 1) { debug = "королей: белых $nK, чёрных $nk\n$rows"; return null }
+
                   val c = StringBuilder()
                   if (b[0][4] == 'K') { if (b[0][7] == 'R') c.append('K'); if (b[0][0] == 'R') c.append('Q') }
                   if (b[7][4] == 'k') { if (b[7][7] == 'r') c.append('k'); if (b[7][0] == 'r') c.append('q') }
