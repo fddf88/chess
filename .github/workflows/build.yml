@@ -52,7 +52,6 @@ jobs:
 
               <application
                   android:label="ChessHelper"
-                  android:extractNativeLibs="true"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -425,7 +424,7 @@ jobs:
                       val c = cell(src, r, row, col)
                       if (c.count < MIN) return false
                       val i = TYPES.indexOf(ch)
-                      for (k in 0 until N * N) sum[i][k] += c.mask[k]
+                      for (k in 0 until N * N) { val row = sum[i]; row[k] = row[k] + c.mask[k].toInt() }
                       n[i]++
                       if (ch.isUpperCase()) lw.add(c.lum) else lb.add(c.lum)
                   }
