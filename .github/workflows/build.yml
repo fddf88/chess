@@ -172,6 +172,7 @@ jobs:
           import android.view.WindowManager
           import android.widget.Button
           import android.widget.LinearLayout
+          import android.widget.TextView
           import android.widget.Toast
 
           class OverlayService : Service() {
@@ -181,6 +182,7 @@ jobs:
               private lateinit var frame: FrameView
               private lateinit var panel: LinearLayout
               private lateinit var panelLp: WindowManager.LayoutParams
+              private lateinit var status: TextView
               private var proj: MediaProjection? = null
               private var reader: ImageReader? = null
               private var vd: VirtualDisplay? = null
@@ -224,9 +226,13 @@ jobs:
                   wm.addView(arrow, full(false))
                   frame = FrameView(this, rect)
 
-                  panel = LinearLayout(this).apply {
+                  status = TextView(this).apply {
+                      setTextColor(0xFFFFFFFF.toInt()); textSize = 12f; setPadding(16, 8, 16, 8)
+                      maxWidth = (w * 0.95f).toInt()
+                      text = "Готов. Сначала «Рамка», потом «Калибр.» на начальной расстановке"
+                  }
+                  val row = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
-                      setBackgroundColor(0xAA000000.toInt())
                       addView(btn("Анализ") { analyze() })
                       addView(btn("Рамка") { toggleFrame() })
                       addView(btn("Калибр.") { calibrate() })
@@ -236,6 +242,12 @@ jobs:
                           it.text = if (whiteMoves) "Ходят: Б" else "Ходят: Ч"
                       })
                       addView(btn("✕") { stopSelf() })
+                  }
+                  panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(0xAA000000.toInt())
+                      addView(status)
+                      addView(row)
                   }
                   panelLp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -263,7 +275,7 @@ jobs:
                   setOnClickListener { a(this) }
               }
 
-              private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
+              private fun toast(s: String) = ui.post { status.text = s; Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
 
               private fun toggleFrame() {
                   if (frameOn) wm.removeView(frame) else {
@@ -305,7 +317,7 @@ jobs:
               }
 
               private fun calibrate() = capture { b ->
-                  toast(if (rec.calibrate(b, rect, flip)) "Калибровка готова" else "Не вижу фигур: поставь рамку точно на доску с начальной расстановкой")
+                  toast(if (rec.calibrate(b, rect, flip)) "Калибровка готова" else "Калибровка не удалась: нужна НАЧАЛЬНАЯ расстановка (все фигуры на местах), рамка точно по доске, верная сторона (↕)")
               }
 
               private fun analyze() {
@@ -317,6 +329,7 @@ jobs:
                           val e = engine ?: Engine(this).also { engine = it }
                           val mv = e.bestMove(fen)
                           ui.post { arrow.show(mv, rect, flip) }
+                          toast(if (mv == null) "Нет хода\n$fen" else "Ход: $mv\n$fen")
                       }
                   }
               }
