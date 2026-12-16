@@ -1,0 +1,608 @@
+name: build-apk
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Создать проект из этого файла
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.chesshelper"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.chesshelper"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+                  ndk { abiFilters += "arm64-v8a" }
+              }
+              // нужно, чтобы libstockfish.so распаковался на диск и его можно было запустить
+              packaging { jniLibs { useLegacyPackaging = true } }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="ChessHelper"
+                  android:extractNativeLibs="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/chesshelper/Engine.kt')"
+          cat > 'app/src/main/java/com/example/chesshelper/Engine.kt' <<'EOF'
+          package com.example.chesshelper
+
+          import android.content.Context
+          import java.io.File
+
+          /** Stockfish как внешний процесс по протоколу UCI. Бинарник лежит в jniLibs/arm64-v8a/libstockfish.so */
+          class Engine(ctx: Context) {
+              private val proc = ProcessBuilder(File(ctx.applicationInfo.nativeLibraryDir, "libstockfish.so").path)
+                  .redirectErrorStream(true).start()
+              private val w = proc.outputStream.bufferedWriter()
+              private val r = proc.inputStream.bufferedReader()
+
+              init {
+                  send("uci"); until("uciok")
+                  send("isready"); until("readyok")
+              }
+
+              private fun send(s: String) { w.write(s + "\n"); w.flush() }
+
+              private fun until(prefix: String): String {
+                  while (true) {
+                      val l = r.readLine() ?: error("Stockfish не запустился")
+                      if (l.startsWith(prefix)) return l
+                  }
+              }
+
+              @Synchronized
+              fun bestMove(fen: String, ms: Int = 800): String? {
+                  send("position fen $fen")
+                  send("go movetime $ms")
+                  val m = until("bestmove").split(" ").getOrNull(1)
+                  return if (m == null || m == "(none)") null else m
+              }
+
+              fun close() { proc.destroy() }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/chesshelper/MainActivity.kt')"
+          cat > 'app/src/main/java/com/example/chesshelper/MainActivity.kt' <<'EOF'
+          package com.example.chesshelper
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+
+          class MainActivity : Activity() {
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  setContentView(Button(this).apply {
+                      text = "Запустить помощника"
+                      setOnClickListener { start() }
+                  })
+              }
+
+              private fun start() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      return
+                  }
+                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), 1)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  if (req == 1 && res == RESULT_OK && data != null) {
+                      startForegroundService(
+                          Intent(this, OverlayService::class.java).putExtra("code", res).putExtra("data", data)
+                      )
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/chesshelper/OverlayService.kt')"
+          cat > 'app/src/main/java/com/example/chesshelper/OverlayService.kt' <<'EOF'
+          package com.example.chesshelper
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.graphics.RectF
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.Toast
+
+          class OverlayService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var rec: Recognizer
+              private lateinit var arrow: ArrowView
+              private lateinit var frame: FrameView
+              private lateinit var panel: LinearLayout
+              private lateinit var panelLp: WindowManager.LayoutParams
+              private var proj: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var vd: VirtualDisplay? = null
+              private var engine: Engine? = null
+              private val ui = Handler(Looper.getMainLooper())
+              private val rect = RectF()
+              private var flip = false
+              private var whiteMoves = true
+              private var frameOn = false
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              @Suppress("DEPRECATION")
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i == null || proj != null) return START_NOT_STICKY
+
+                  getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel("c", "ChessHelper", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "c").setContentTitle("ChessHelper работает")
+                      .setSmallIcon(android.R.drawable.ic_menu_view).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+
+                  val dm = resources.displayMetrics
+                  val w = dm.widthPixels; val h = dm.heightPixels
+                  rect.set(40f, h * 0.25f, w - 40f, h * 0.25f + w - 80f)
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  rec = Recognizer(this)
+
+                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  proj = mpm.getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra<Intent>("data")!!)
+                  proj!!.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { stopSelf() }
+                  }, ui)
+                  reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                  vd = proj!!.createVirtualDisplay(
+                      "cap", w, h, dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      reader!!.surface, null, null
+                  )
+
+                  arrow = ArrowView(this)
+                  wm.addView(arrow, full(false))
+                  frame = FrameView(this, rect)
+
+                  panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setBackgroundColor(0xAA000000.toInt())
+                      addView(btn("Анализ") { analyze() })
+                      addView(btn("Рамка") { toggleFrame() })
+                      addView(btn("Калибр.") { calibrate() })
+                      addView(btn("↕") { flip = !flip; toast(if (flip) "Чёрные снизу" else "Белые снизу") })
+                      addView(btn("Ходят: Б") {
+                          whiteMoves = !whiteMoves
+                          it.text = if (whiteMoves) "Ходят: Б" else "Ходят: Ч"
+                      })
+                      addView(btn("✕") { stopSelf() })
+                  }
+                  panelLp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; y = 40 }
+                  wm.addView(panel, panelLp)
+                  return START_NOT_STICKY
+              }
+
+              private fun full(touchable: Boolean) = WindowManager.LayoutParams(
+                  WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                      (if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
+                  PixelFormat.TRANSLUCENT
+              )
+
+              private fun btn(t: String, a: (Button) -> Unit) = Button(this).apply {
+                  text = t; textSize = 11f; isAllCaps = false
+                  minWidth = 0; minimumWidth = 0
+                  setPadding(18, 8, 18, 8)
+                  setOnClickListener { a(this) }
+              }
+
+              private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
+
+              private fun toggleFrame() {
+                  if (frameOn) wm.removeView(frame) else {
+                      wm.addView(frame, full(true))
+                      wm.removeView(panel); wm.addView(panel, panelLp) // панель снова сверху
+                  }
+                  frameOn = !frameOn
+              }
+
+              private fun setHidden(hide: Boolean) {
+                  val v = if (hide) View.INVISIBLE else View.VISIBLE
+                  arrow.visibility = v; frame.visibility = v; panel.visibility = v
+              }
+
+              private fun grab(): Bitmap? {
+                  repeat(20) {
+                      reader?.acquireLatestImage()?.use { img ->
+                          val p = img.planes[0]
+                          val full = Bitmap.createBitmap(p.rowStride / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
+                          full.copyPixelsFromBuffer(p.buffer)
+                          return Bitmap.createBitmap(full, 0, 0, img.width, img.height)
+                      }
+                      Thread.sleep(50)
+                  }
+                  return null
+              }
+
+              /** Прячем свои окна, чтобы они не попали в кадр, снимаем экран и отдаём кадр в block. */
+              private fun capture(block: (Bitmap) -> Unit) {
+                  setHidden(true)
+                  ui.postDelayed({
+                      Thread {
+                          val b = grab()
+                          ui.post { setHidden(false) }
+                          if (b == null) toast("Нет кадра, попробуй ещё раз")
+                          else try { block(b) } catch (e: Exception) { toast("Ошибка: ${e.message}") }
+                      }.start()
+                  }, 250)
+              }
+
+              private fun calibrate() = capture { b ->
+                  toast(if (rec.calibrate(b, rect, flip)) "Калибровка готова" else "Не вижу фигур: поставь рамку точно на доску с начальной расстановкой")
+              }
+
+              private fun analyze() {
+                  arrow.clear()
+                  capture { b ->
+                      val fen = rec.fen(b, rect, flip, whiteMoves)
+                      if (fen == null) toast("Не распознал доску. Проверь рамку и калибровку")
+                      else {
+                          val e = engine ?: Engine(this).also { engine = it }
+                          val mv = e.bestMove(fen)
+                          ui.post { arrow.show(mv, rect, flip) }
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  runCatching { wm.removeView(arrow); wm.removeView(panel); if (frameOn) wm.removeView(frame) }
+                  vd?.release(); reader?.close(); proj?.stop(); engine?.close()
+                  super.onDestroy()
+              }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/chesshelper/Recognizer.kt')"
+          cat > 'app/src/main/java/com/example/chesshelper/Recognizer.kt' <<'EOF'
+          package com.example.chesshelper
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.RectF
+          import android.util.Base64
+          import kotlin.math.abs
+
+          /**
+           * Распознавание доски по шаблонам. Сначала калибровка на начальной расстановке
+           * (шаблоны фигур вырезаются прямо из твоего экрана), потом сравнение клеток с шаблонами.
+           * Фон клетки отсекается заливкой от краёв, поэтому светлые/тёмные клетки и подсветка хода не мешают.
+           */
+          class Recognizer(ctx: Context) {
+              private val N = 32
+              private val TOL = 70
+              private val MIN = 100
+              private val TYPES = "PNBRQKpnbrqk"
+              private val prefs = ctx.getSharedPreferences("tpl", Context.MODE_PRIVATE)
+              private var tpl: Array<ByteArray>? = null
+              private var whiteLum = 0f
+              private var blackLum = 0f
+
+              init {
+                  val s = Array(12) { prefs.getString("t$it", null) }
+                  if (s.all { it != null }) {
+                      tpl = Array(12) { Base64.decode(s[it], Base64.NO_WRAP) }
+                      whiteLum = prefs.getFloat("lw", 0f)
+                      blackLum = prefs.getFloat("lb", 0f)
+                  }
+              }
+
+              private class Cell(val mask: ByteArray, val count: Int, val lum: Float)
+
+              private fun cell(src: Bitmap, r: RectF, row: Int, col: Int): Cell {
+                  val cs = r.width() / 8f
+                  val m = cs * 0.08f
+                  val side = (cs - 2 * m).toInt()
+                  val x = (r.left + col * cs + m).toInt().coerceIn(0, src.width - side)
+                  val y = (r.top + row * cs + m).toInt().coerceIn(0, src.height - side)
+                  val px = IntArray(N * N)
+                  Bitmap.createScaledBitmap(Bitmap.createBitmap(src, x, y, side, side), N, N, true)
+                      .getPixels(px, 0, N, 0, 0, N, N)
+
+                  fun isBorder(k: Int): Boolean { val i = k / N; val j = k % N; return i == 0 || j == 0 || i == N - 1 || j == N - 1 }
+                  val border = (0 until N * N).filter { isBorder(it) }.map { px[it] }
+                  fun med(sh: Int) = border.map { (it shr sh) and 255 }.sorted()[border.size / 2]
+                  val br = med(16); val bg = med(8); val bb = med(0)
+                  fun near(p: Int) =
+                      abs(((p shr 16) and 255) - br) + abs(((p shr 8) and 255) - bg) + abs((p and 255) - bb) < TOL
+
+                  val seen = BooleanArray(N * N)
+                  val q = IntArray(N * N)
+                  var h = 0; var t = 0
+                  fun push(n: Int) { if (!seen[n] && near(px[n])) { seen[n] = true; q[t++] = n } }
+                  for (k in 0 until N * N) if (isBorder(k)) push(k)
+                  while (h < t) {
+                      val k = q[h++]; val i = k / N; val j = k % N
+                      if (j < N - 1) push(k + 1)
+                      if (j > 0) push(k - 1)
+                      if (i < N - 1) push(k + N)
+                      if (i > 0) push(k - N)
+                  }
+
+                  val mask = ByteArray(N * N)
+                  var cnt = 0; var lum = 0f
+                  for (k in 0 until N * N) if (!seen[k]) {
+                      mask[k] = 1; cnt++
+                      val p = px[k]
+                      lum += 0.299f * ((p shr 16) and 255) + 0.587f * ((p shr 8) and 255) + 0.114f * (p and 255)
+                  }
+                  return Cell(mask, cnt, if (cnt > 0) lum / cnt else 0f)
+              }
+
+              private fun startPiece(rank: Int, file: Int): Char? = when (rank) {
+                  0 -> "RNBQKBNR"[file]
+                  1 -> 'P'
+                  6 -> 'p'
+                  7 -> "rnbqkbnr"[file]
+                  else -> null
+              }
+
+              /** Вызывать на начальной расстановке. flip=true, если чёрные снизу. */
+              fun calibrate(src: Bitmap, r: RectF, flip: Boolean): Boolean {
+                  val sum = Array(12) { IntArray(N * N) }
+                  val n = IntArray(12)
+                  val lw = ArrayList<Float>(); val lb = ArrayList<Float>()
+                  for (row in 0..7) for (col in 0..7) {
+                      val rank = if (flip) row else 7 - row
+                      val file = if (flip) 7 - col else col
+                      val ch = startPiece(rank, file) ?: continue
+                      val c = cell(src, r, row, col)
+                      if (c.count < MIN) return false
+                      val i = TYPES.indexOf(ch)
+                      for (k in 0 until N * N) sum[i][k] += c.mask[k]
+                      n[i]++
+                      if (ch.isUpperCase()) lw.add(c.lum) else lb.add(c.lum)
+                  }
+                  val t = Array(12) { i -> ByteArray(N * N) { k -> if (sum[i][k] * 2 >= n[i]) 1 else 0 } }
+                  tpl = t
+                  whiteLum = lw.average().toFloat()
+                  blackLum = lb.average().toFloat()
+                  prefs.edit().apply {
+                      for (i in 0..11) putString("t$i", Base64.encodeToString(t[i], Base64.NO_WRAP))
+                      putFloat("lw", whiteLum); putFloat("lb", blackLum)
+                  }.apply()
+                  return true
+              }
+
+              /** Возвращает FEN или null, если доска не распознана / не откалибрована. */
+              fun fen(src: Bitmap, r: RectF, flip: Boolean, whiteMoves: Boolean): String? {
+                  val t = tpl ?: return null
+                  val b = Array(8) { CharArray(8) { ' ' } }
+                  for (row in 0..7) for (col in 0..7) {
+                      val c = cell(src, r, row, col)
+                      if (c.count < MIN) continue
+                      val white = abs(c.lum - whiteLum) < abs(c.lum - blackLum)
+                      var best = 0; var bd = Int.MAX_VALUE
+                      for (i in if (white) 0..5 else 6..11) {
+                          var d = 0
+                          for (k in 0 until N * N) if (t[i][k] != c.mask[k]) d++
+                          if (d < bd) { bd = d; best = i }
+                      }
+                      val rank = if (flip) row else 7 - row
+                      val file = if (flip) 7 - col else col
+                      b[rank][file] = TYPES[best]
+                  }
+                  if (b.sumOf { rw -> rw.count { it == 'K' } } != 1 || b.sumOf { rw -> rw.count { it == 'k' } } != 1) return null
+
+                  val rows = (7 downTo 0).joinToString("/") { rk ->
+                      val sb = StringBuilder(); var e = 0
+                      for (f in 0..7) {
+                          val ch = b[rk][f]
+                          if (ch == ' ') e++ else { if (e > 0) { sb.append(e); e = 0 }; sb.append(ch) }
+                      }
+                      if (e > 0) sb.append(e)
+                      sb.toString()
+                  }
+                  val c = StringBuilder()
+                  if (b[0][4] == 'K') { if (b[0][7] == 'R') c.append('K'); if (b[0][0] == 'R') c.append('Q') }
+                  if (b[7][4] == 'k') { if (b[7][7] == 'r') c.append('k'); if (b[7][0] == 'r') c.append('q') }
+                  return "$rows ${if (whiteMoves) "w" else "b"} ${if (c.isEmpty()) "-" else c} - 0 1"
+              }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/chesshelper/Views.kt')"
+          cat > 'app/src/main/java/com/example/chesshelper/Views.kt' <<'EOF'
+          package com.example.chesshelper
+
+          import android.content.Context
+          import android.graphics.*
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.atan2
+          import kotlin.math.cos
+          import kotlin.math.hypot
+          import kotlin.math.sin
+
+          /** Стрелка подсказки поверх доски. */
+          class ArrowView(ctx: Context) : View(ctx) {
+              private var from: PointF? = null
+              private var to: PointF? = null
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = 0xCCFF9800.toInt(); strokeWidth = 24f
+                  strokeCap = Paint.Cap.ROUND; style = Paint.Style.STROKE
+              }
+
+              fun clear() { from = null; to = null; invalidate() }
+
+              fun show(mv: String?, r: RectF, flip: Boolean) {
+                  if (mv == null || mv.length < 4) { clear(); return }
+                  val s = r.width() / 8f
+                  fun pt(file: Int, rank: Int): PointF {
+                      val col = if (flip) 7 - file else file
+                      val row = if (flip) rank else 7 - rank
+                      return PointF(r.left + (col + 0.5f) * s, r.top + (row + 0.5f) * s)
+                  }
+                  from = pt(mv[0] - 'a', mv[1] - '1')
+                  to = pt(mv[2] - 'a', mv[3] - '1')
+                  invalidate()
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val a = from ?: return
+                  val b = to ?: return
+                  c.drawLine(a.x, a.y, b.x, b.y, p)
+                  val ang = atan2(b.y - a.y, b.x - a.x)
+                  for (d in floatArrayOf(2.6f, -2.6f)) c.drawLine(b.x, b.y, b.x + 60f * cos(ang + d), b.y + 60f * sin(ang + d), p)
+              }
+          }
+
+          /** Рамка доски: тащишь — двигается, тянешь за кружок в правом нижнем углу — меняется размер. */
+          class FrameView(ctx: Context, private val rect: RectF) : View(ctx) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.CYAN; style = Paint.Style.STROKE; strokeWidth = 3f }
+              private val hp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.CYAN }
+              private var mode = 0
+              private var lx = 0f
+              private var ly = 0f
+
+              override fun onDraw(c: Canvas) {
+                  c.drawRect(rect, p)
+                  val s = rect.width() / 8f
+                  for (i in 1..7) {
+                      c.drawLine(rect.left + i * s, rect.top, rect.left + i * s, rect.bottom, p)
+                      c.drawLine(rect.left, rect.top + i * s, rect.right, rect.top + i * s, p)
+                  }
+                  c.drawCircle(rect.right, rect.bottom, 36f, hp)
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.action) {
+                      MotionEvent.ACTION_DOWN -> {
+                          mode = if (hypot(e.x - rect.right, e.y - rect.bottom) < 100f) 2 else 1
+                          lx = e.x; ly = e.y
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          val dx = e.x - lx; val dy = e.y - ly
+                          lx = e.x; ly = e.y
+                          if (mode == 2) {
+                              val side = (rect.width() + (dx + dy) / 2f).coerceAtLeast(200f)
+                              rect.right = rect.left + side; rect.bottom = rect.top + side
+                          } else rect.offset(dx, dy)
+                      }
+                  }
+                  invalidate()
+                  return true
+              }
+          }
+          EOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          EOF
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ChessHelper"
+          include(":app")
+          EOF
+
+      - name: Собрать Stockfish под Android (arm64)
+        run: |
+          export PATH="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          git clone --depth 1 https://github.com/official-stockfish/Stockfish.git
+          cd Stockfish/src
+          make net
+          make -j build ARCH=armv8 COMP=ndk
+          llvm-strip stockfish
+          mkdir -p ../../app/src/main/jniLibs/arm64-v8a
+          cp stockfish ../../app/src/main/jniLibs/arm64-v8a/libstockfish.so
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Собрать APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChessHelper-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
