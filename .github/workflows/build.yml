@@ -159,6 +159,7 @@ jobs:
           import android.graphics.Bitmap
           import android.graphics.PixelFormat
           import android.graphics.RectF
+          import android.util.DisplayMetrics
           import android.hardware.display.DisplayManager
           import android.hardware.display.VirtualDisplay
           import android.media.ImageReader
@@ -167,6 +168,7 @@ jobs:
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
+          import android.view.Display
           import android.view.Gravity
           import android.view.View
           import android.view.WindowManager
@@ -205,7 +207,9 @@ jobs:
                       .setSmallIcon(android.R.drawable.ic_menu_view).build()
                   startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
 
-                  val dm = resources.displayMetrics
+                  // реальный размер экрана целиком (с системными панелями), иначе снимок масштабируется и сдвигается
+                  val dm = DisplayMetrics()
+                  (getSystemService(DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(dm)
                   val w = dm.widthPixels; val h = dm.heightPixels
                   rect.set(40f, h * 0.25f, w - 40f, h * 0.25f + w - 80f)
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -266,7 +270,7 @@ jobs:
                       WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                       (if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
                   PixelFormat.TRANSLUCENT
-              )
+              ).apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
 
               private fun btn(t: String, a: (Button) -> Unit) = Button(this).apply {
                   text = t; textSize = 11f; isAllCaps = false
@@ -317,14 +321,14 @@ jobs:
               }
 
               private fun calibrate() = capture { b ->
-                  toast(if (rec.calibrate(b, rect, flip)) "Калибровка готова" else "Калибровка не удалась: нужна НАЧАЛЬНАЯ расстановка (все фигуры на местах), рамка точно по доске, верная сторона (↕)")
+                  toast(if (rec.calibrate(b, rect, flip)) "Калибровка готова (кадр ${b.width}x${b.height})" else "Калибровка не удалась: нужна НАЧАЛЬНАЯ расстановка (все фигуры на местах), рамка точно по доске, верная сторона (↕)")
               }
 
               private fun analyze() {
                   arrow.clear()
                   capture { b ->
                       val fen = rec.fen(b, rect, flip, whiteMoves)
-                      if (fen == null) toast("Не распознал доску.\n${rec.debug}")
+                      if (fen == null) toast("Не распознал доску.\n${rec.debug}\nкадр ${b.width}x${b.height}, рамка ${rect.left.toInt()},${rect.top.toInt()} ${rect.width().toInt()}")
                       else {
                           val e = engine ?: Engine(this).also { engine = it }
                           val mv = e.bestMove(fen)
